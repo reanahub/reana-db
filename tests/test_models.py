@@ -77,6 +77,20 @@ def test_user_idp_identity_is_unique(db, session):
     session.rollback()
 
 
+def test_user_last_active_on_is_unset_until_recorded(session, new_user):
+    """Test that users have no last active date until one is recorded."""
+    assert new_user.last_active_on is None
+
+    active_on = date(2026, 12, 3)
+    session.query(User).filter_by(id_=new_user.id_).update(
+        {User.last_active_on: active_on}
+    )
+    session.commit()
+    session.refresh(new_user)
+
+    assert new_user.last_active_on == active_on
+
+
 @pytest.mark.parametrize(
     "idp_issuer,idp_subject",
     [

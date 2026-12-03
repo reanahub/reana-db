@@ -49,6 +49,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     Enum,
     ForeignKey,
@@ -183,6 +184,8 @@ class User(Base, Timestamp, QuotaBase):
     """Per-user secret used to authenticate incoming GitLab webhooks."""
     gitlab_webhook_secret_expires_at = Column(DateTime)
     """Time after which the delegated GitLab webhook secret is rejected."""
+    last_active_on = Column(Date)
+    """UTC date of the user's latest authenticated request, if known."""
     workflows = relationship("Workflow", backref="owner")
     workflows_shared_with_me = relationship(
         "Workflow",
