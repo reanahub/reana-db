@@ -81,7 +81,7 @@ def _get_workflow_with_uuid_or_name(
     :rtype: reana-db.models.Workflow
     """
     from reana_db.database import Session
-    from reana_db.models import UserWorkflow, Workflow
+    from reana_db.models import Workflow
 
     # Check existence
     if not uuid_or_name:
@@ -155,37 +155,31 @@ def _get_workflow_with_uuid_or_name(
 
         # `run_number` is valid.
 
-        # Search by `run_number_major` and `run_number_minor`, since it is a primary key.
-        if include_shared_workflows:
-            workflow = (
-                Session.query(Workflow)
-                .outerjoin(UserWorkflow, UserWorkflow.workflow_id == Workflow.id_)
-                .filter(
-                    (Workflow.name == workflow_name)
-                    & (Workflow.run_number_major == run_number_major)
-                    & (Workflow.run_number_minor == run_number_minor)
-                    & (
-                        (Workflow.owner_id == user_uuid)
-                        | ((UserWorkflow.user_id == user_uuid) & UserWorkflow.is_active)
-                    )
-                )
-                .one_or_none()
+        # Search by `run_number_major` and `run_number_minor`, which identify
+        # a workflow of an owner. A name refers to the user's own workflows
+        # whenever the user has any of that name.
+        workflow = (
+            Session.query(Workflow)
+            .filter(
+                Workflow.name == workflow_name,
+                Workflow.run_number_major == run_number_major,
+                Workflow.run_number_minor == run_number_minor,
+                Workflow.owner_id == user_uuid,
             )
-        else:
-            workflow = (
-                Session.query(Workflow)
-                .filter(
-                    Workflow.name == workflow_name,
-                    Workflow.run_number_major == run_number_major,
-                    Workflow.run_number_minor == run_number_minor,
-                    Workflow.owner_id == user_uuid,
-                )
-                .one_or_none()
+            .one_or_none()
+        )
+        if (
+            workflow is None
+            and include_shared_workflows
+            and not _has_workflow_named(workflow_name, user_uuid)
+        ):
+            workflow = _get_shared_workflow_by_name(
+                workflow_name, user_uuid, (run_number_major, run_number_minor)
             )
 
         if not workflow:
             raise ValueError(
-                f"REANA_WORKON is set to {workflow_name}.{str(int(run_number))}, but "
+                f"REANA_WORKON is set to {uuid_or_name}, but "
                 "that workflow does not exist. "
                 "Please set your REANA_WORKON environment "
                 "variable appropriately."
@@ -194,41 +188,79 @@ def _get_workflow_with_uuid_or_name(
         return workflow
 
 
+def _has_workflow_named(workflow_name, user_uuid):
+    """Return whether the user owns a workflow of this name."""
+    from reana_db.database import Session
+    from reana_db.models import Workflow
+
+    return (
+        Session.query(Workflow.id_)
+        .filter(Workflow.name == workflow_name, Workflow.owner_id == user_uuid)
+        .first()
+        is not None
+    )
+
+
+def _get_shared_workflow_by_name(workflow_name, user_uuid, run_number=None):
+    """Return the latest run of a workflow of this name shared with the user.
+
+    Workflows of this name shared by different owners are ambiguous, whatever
+    the run number, as each owner numbers their runs separately, so they are
+    reported rather than chosen between.
+
+    :param run_number: Optional pair of major and minor run numbers.
+    :rtype: reana-db.models.Workflow or None
+    """
+    from reana_db.database import Session
+    from reana_db.models import UserWorkflow, Workflow
+
+    shared_workflows = (
+        Session.query(Workflow)
+        .join(UserWorkflow, UserWorkflow.workflow_id == Workflow.id_)
+        .filter(
+            Workflow.name == workflow_name,
+            UserWorkflow.user_id == user_uuid,
+            UserWorkflow.is_active,
+        )
+    )
+    owners = shared_workflows.with_entities(Workflow.owner_id).distinct().limit(2)
+    if len(owners.all()) > 1:
+        raise ValueError(
+            f"Workflows named {workflow_name} were shared with you by several "
+            "users. Please use the workflow ID instead."
+        )
+    if run_number is not None:
+        run_number_major, run_number_minor = run_number
+        shared_workflows = shared_workflows.filter(
+            Workflow.run_number_major == run_number_major,
+            Workflow.run_number_minor == run_number_minor,
+        )
+    return shared_workflows.order_by(
+        Workflow.run_number_major.desc(), Workflow.run_number_minor.desc()
+    ).first()
+
+
 def _get_workflow_by_name(workflow_name, user_uuid, include_shared_workflows=False):
     """From Workflows named as `workflow_name` the latest run_number.
+
+    A name refers to the user's own workflows whenever the user has any of
+    that name, and otherwise to the workflows of that name shared with them.
 
     Only use when you are sure that workflow_name is not UUIDv4.
 
     :rtype: reana-db.models.Workflow
     """
     from reana_db.database import Session
-    from reana_db.models import UserWorkflow, Workflow
+    from reana_db.models import Workflow
 
-    if include_shared_workflows:
-        workflow = (
-            Session.query(Workflow)
-            .outerjoin(UserWorkflow, Workflow.id_ == UserWorkflow.workflow_id)
-            .filter(
-                (Workflow.name == workflow_name)
-                & (
-                    (Workflow.owner_id == user_uuid)
-                    | ((UserWorkflow.user_id == user_uuid) & UserWorkflow.is_active)
-                )
-            )
-            .order_by(
-                Workflow.run_number_major.desc(), Workflow.run_number_minor.desc()
-            )
-            .first()
-        )
-    else:
-        workflow = (
-            Session.query(Workflow)
-            .filter(Workflow.name == workflow_name, Workflow.owner_id == user_uuid)
-            .order_by(
-                Workflow.run_number_major.desc(), Workflow.run_number_minor.desc()
-            )
-            .first()
-        )
+    workflow = (
+        Session.query(Workflow)
+        .filter(Workflow.name == workflow_name, Workflow.owner_id == user_uuid)
+        .order_by(Workflow.run_number_major.desc(), Workflow.run_number_minor.desc())
+        .first()
+    )
+    if workflow is None and include_shared_workflows:
+        workflow = _get_shared_workflow_by_name(workflow_name, user_uuid)
 
     if not workflow:
         raise ValueError(

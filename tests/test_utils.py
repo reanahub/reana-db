@@ -831,3 +831,163 @@ def test_store_workflow_disk_quota_override_bypasses_policy_gates(monkeypatch):
 
     assert workflow_resource.quota_used == 294912
     session.commit.assert_called_once()
+
+
+def _new_workflow(session, owner, name="analysis", restart_of=None):
+    """Add a run of a workflow owned by ``owner``, or a restart of a run."""
+    workflow = Workflow(
+        id_=uuid4(),
+        name=name,
+        owner_id=owner.id_,
+        reana_specification=[],
+        type_="serial",
+        logs="",
+        restart=restart_of is not None,
+        run_number=restart_of,
+    )
+    session.add(workflow)
+    session.commit()
+    return workflow
+
+
+def _share(session, workflow, user, expired=False):
+    """Share ``workflow`` with ``user``, or share it until yesterday."""
+    valid_until = datetime.now() - timedelta(days=1) if expired else None
+    session.add(
+        UserWorkflow(
+            workflow_id=workflow.id_, user_id=user.id_, valid_until=valid_until
+        )
+    )
+    session.commit()
+
+
+def _new_users(session, count):
+    """Add ``count`` users."""
+    users = [User(email=f"{uuid4()}@reana.io") for _ in range(count)]
+    session.add_all(users)
+    session.commit()
+    return users
+
+
+def test_get_workflow_with_uuid_or_name_prefers_own_workflows(session, new_user):
+    """Resolve a name to the user's own workflows whenever there are any."""
+    own = _new_workflow(session, new_user)
+    other_user = User(email=f"{uuid4()}@reana.io")
+    session.add(other_user)
+    session.commit()
+    shared_runs = [_new_workflow(session, other_user) for _ in range(3)]
+    for shared in shared_runs:
+        _share(session, shared, new_user)
+
+    user_uuid = str(new_user.id_)
+    assert _get_workflow_with_uuid_or_name("analysis", user_uuid, True) == own
+    assert _get_workflow_with_uuid_or_name("analysis.1", user_uuid, True) == own
+    with pytest.raises(ValueError):
+        _get_workflow_with_uuid_or_name("analysis.3", user_uuid, True)
+    assert (
+        _get_workflow_with_uuid_or_name(str(shared_runs[0].id_), user_uuid, True)
+        == shared_runs[0]
+    )
+
+
+def test_get_workflow_with_uuid_or_name_resolves_shared_workflows(session, new_user):
+    """Resolve a name to a shared workflow when the user has none of that name."""
+    owner = User(email=f"{uuid4()}@reana.io")
+    session.add(owner)
+    session.commit()
+    runs = [_new_workflow(session, owner) for _ in range(2)]
+    for run in runs:
+        _share(session, run, new_user)
+
+    user_uuid = str(new_user.id_)
+    assert _get_workflow_with_uuid_or_name("analysis", user_uuid, True) == runs[1]
+    assert _get_workflow_with_uuid_or_name("analysis.1", user_uuid, True) == runs[0]
+    with pytest.raises(ValueError):
+        _get_workflow_with_uuid_or_name("analysis", user_uuid)
+
+
+def test_get_workflow_with_uuid_or_name_reports_ambiguous_shares(session, new_user):
+    """Report workflows of the same name shared by several users."""
+    owners = [User(email=f"{uuid4()}@reana.io") for _ in range(2)]
+    session.add_all(owners)
+    session.commit()
+    workflows = [_new_workflow(session, owner) for owner in owners]
+    for workflow in workflows:
+        _share(session, workflow, new_user)
+
+    user_uuid = str(new_user.id_)
+    for name in ("analysis", "analysis.1"):
+        with pytest.raises(ValueError, match="several users"):
+            _get_workflow_with_uuid_or_name(name, user_uuid, True)
+    for workflow in workflows:
+        assert (
+            _get_workflow_with_uuid_or_name(str(workflow.id_), user_uuid, True)
+            == workflow
+        )
+
+
+def test_get_workflow_with_uuid_or_name_reports_shares_of_other_runs(session, new_user):
+    """Report a name shared by several users, whatever run number is given."""
+    first_owner, second_owner = _new_users(session, 2)
+    first_run = _new_workflow(session, first_owner)
+    _new_workflow(session, second_owner)
+    second_run = _new_workflow(session, second_owner)
+    restart = _new_workflow(session, first_owner, restart_of="1")
+    for workflow in (first_run, second_run, restart):
+        _share(session, workflow, new_user)
+
+    user_uuid = str(new_user.id_)
+    for name in ("analysis", "analysis.", "analysis.1", "analysis.2", "analysis.1.1"):
+        with pytest.raises(ValueError, match="several users"):
+            _get_workflow_with_uuid_or_name(name, user_uuid, True)
+
+
+def test_get_workflow_with_uuid_or_name_ignores_expired_shares(session, new_user):
+    """Resolve names among active shares only."""
+    first_owner, second_owner = _new_users(session, 2)
+    first_run, second_run = [_new_workflow(session, first_owner) for _ in range(2)]
+    _share(session, first_run, new_user)
+    _share(session, second_run, new_user, expired=True)
+    _share(session, _new_workflow(session, second_owner), new_user, expired=True)
+
+    user_uuid = str(new_user.id_)
+    assert _get_workflow_with_uuid_or_name("analysis", user_uuid, True) == first_run
+    assert _get_workflow_with_uuid_or_name("analysis.1", user_uuid, True) == (first_run)
+    with pytest.raises(ValueError, match="does not exist"):
+        _get_workflow_with_uuid_or_name("analysis.2", user_uuid, True)
+
+
+def test_get_workflow_with_uuid_or_name_resolves_shared_restarts(session, new_user):
+    """Resolve restarted runs, which own runs of the same name hide."""
+    (owner,) = _new_users(session, 1)
+    run = _new_workflow(session, owner)
+    restart = _new_workflow(session, owner, restart_of="1")
+    for workflow in (run, restart):
+        _share(session, workflow, new_user)
+
+    user_uuid = str(new_user.id_)
+    for name in ("analysis", "analysis.", "analysis.1.1"):
+        assert _get_workflow_with_uuid_or_name(name, user_uuid, True) == restart
+    assert _get_workflow_with_uuid_or_name("analysis.1", user_uuid, True) == run
+
+    own = _new_workflow(session, new_user)
+    for name in ("analysis", "analysis.", "analysis.1"):
+        assert _get_workflow_with_uuid_or_name(name, user_uuid, True) == own
+    with pytest.raises(ValueError, match="REANA_WORKON is set to analysis.1.1, but"):
+        _get_workflow_with_uuid_or_name("analysis.1.1", user_uuid, True)
+
+
+def test_get_workflow_with_uuid_or_name_prefers_own_over_several_shares(
+    session, new_user
+):
+    """Resolve to own workflows even when several users share the name."""
+    own = _new_workflow(session, new_user)
+    for owner in _new_users(session, 2):
+        for _ in range(2):
+            _share(session, _new_workflow(session, owner), new_user)
+
+    user_uuid = str(new_user.id_)
+    for name in ("analysis", "analysis.", "analysis.1"):
+        assert _get_workflow_with_uuid_or_name(name, user_uuid, True) == own
+    with pytest.raises(ValueError, match="does not exist"):
+        _get_workflow_with_uuid_or_name("analysis.2", user_uuid, True)
