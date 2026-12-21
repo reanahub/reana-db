@@ -13,7 +13,7 @@ from __future__ import absolute_import, print_function
 import os
 import re
 
-from setuptools import find_packages, setup
+from setuptools import find_namespace_packages, setup
 
 readme = open("README.md").read()
 history = open("CHANGELOG.md").read()
@@ -49,7 +49,7 @@ install_requires = [
     "reana-commons>=0.95.0a27,<0.96.0",
 ]
 
-packages = find_packages()
+packages = find_namespace_packages(include=["reana_db", "reana_db.*"])
 
 
 # Get the version string. Cannot be done with import!
