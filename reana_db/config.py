@@ -62,9 +62,11 @@ SQLALCHEMY_MAX_OVERFLOW = int(float(os.getenv("SQLALCHEMY_MAX_OVERFLOW", 2)))
 """How many new connections can temporarily exceed the pool size?"""
 
 SQLALCHEMY_POOL_PRE_PING = (
-    os.getenv("SQLALCHEMY_POOL_PRE_PING", "False").lower() == "true"
+    os.getenv("SQLALCHEMY_POOL_PRE_PING", "True").lower() == "true"
 )
-"""Do we always pre-ping for pessimistic connection handling?"""
+"""Do we check that a connection still works before using it?
+
+This replaces the connections that were lost after a database restart."""
 
 SQLALCHEMY_POOL_RECYCLE = int(float(os.getenv("SQLALCHEMY_POOL_RECYCLE", 3600)))
 """How many seconds a connection can persist?"""

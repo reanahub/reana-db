@@ -68,3 +68,20 @@ def test_periodic_quota_config_rejects_negative_or_decimal_months(monkeypatch):
                 importlib.reload(config)
 
     importlib.reload(config)
+
+
+@pytest.mark.parametrize(
+    "value, expected", [(None, True), ("true", True), ("false", False)]
+)
+def test_connections_are_checked_unless_disabled(monkeypatch, value, expected):
+    """Test database connections are checked by default, which can be disabled."""
+    with monkeypatch.context() as context:
+        context.delenv("SQLALCHEMY_POOL_PRE_PING", raising=False)
+        if value is not None:
+            context.setenv("SQLALCHEMY_POOL_PRE_PING", value)
+
+        reloaded_config = importlib.reload(config)
+
+        assert reloaded_config.SQLALCHEMY_POOL_PRE_PING is expected
+
+    importlib.reload(config)
