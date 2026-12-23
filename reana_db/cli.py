@@ -271,10 +271,10 @@ def create_default_resources():
     """Create default quota resources."""
     created_resources = Resource.initialise_default_resources()
     if created_resources:
-        click.secho(
-            "Created resources: {}".format([r.name for r in created_resources]),
-            fg="green",
-        )
+        names = [r.name for r in created_resources]
+        if len(names) > 1:
+            names = [", ".join(names[:-1]) + " and " + names[-1]]
+        click.secho("Created resources: {}.".format(names[0]), fg="green")
     else:
         click.secho(
             "No action to be taken: default resources already exist.", fg="yellow"

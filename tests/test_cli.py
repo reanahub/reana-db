@@ -12,6 +12,7 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import mock
+import pytest
 from click.testing import CliRunner
 
 import reana_db.cli as cli_module
@@ -28,6 +29,30 @@ def test_create_default_resources_succeeds_when_resources_exist(monkeypatch):
 
     assert result.exit_code == 0
     assert "default resources already exist" in result.output
+
+
+@pytest.mark.parametrize(
+    "names, expected",
+    [
+        (["processing time"], "processing time"),
+        (["processing time", "shared storage"], "processing time and shared storage"),
+    ],
+)
+def test_create_default_resources_lists_resources_in_prose(
+    monkeypatch, names, expected
+):
+    """Test created resources are listed as English prose."""
+    resources = [SimpleNamespace(name=name) for name in names]
+    monkeypatch.setattr(
+        cli_module.Resource,
+        "initialise_default_resources",
+        mock.Mock(return_value=resources),
+    )
+
+    result = CliRunner().invoke(cli_module.cli, ["quota", "create-default-resources"])
+
+    assert result.exit_code == 0
+    assert result.output == f"Created resources: {expected}.\n"
 
 
 def test_resource_usage_update_passes_override_policy_checks(monkeypatch):
