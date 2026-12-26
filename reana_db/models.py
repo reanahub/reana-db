@@ -1001,6 +1001,7 @@ def job_status_change_listener(job, new_status, old_status, initiator):
         if new_status in [
             JobStatus.finished,
             JobStatus.failed,
+            JobStatus.stopped,
         ]:
             job.finished_at = datetime.now()
         elif new_status in [JobStatus.running]:
