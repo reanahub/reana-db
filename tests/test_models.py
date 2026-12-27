@@ -916,6 +916,25 @@ def test_job_end_time(session, run_workflow, status):
     assert job.finished_at == finished_at
 
 
+def test_expired_job_status_does_not_flush_pending_jobs(run_workflow):
+    """Changing an expired status must leave incomplete jobs pending."""
+    workflow = run_workflow(finish=False)
+    independent_session = sessionmaker(bind=database.engine, autoflush=True)
+    with independent_session() as session:
+        job = Job(workflow_uuid=workflow.id_, status=JobStatus.running)
+        session.add(job)
+        session.flush()
+        session.expire(job)
+
+        pending = Job()  # The caller has yet to assign its workflow.
+        session.add(pending)
+        job.status = JobStatus.stopped
+
+        assert pending in session.new
+        assert session.autoflush
+        assert job.finished_at is not None
+
+
 @pytest.mark.parametrize(
     "REANA_RUNTIME_KUBERNETES_KEEP_ALIVE_JOBS_WITH_STATUSES, job_status, should_cleanup, class_, emits_warning",
     [

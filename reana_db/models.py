@@ -997,9 +997,12 @@ class Job(Base, Timestamp):
 @event.listens_for(Job.status, "set")
 def job_status_change_listener(job, new_status, old_status, initiator):
     """Job status change listener."""
-    if old_status is NO_VALUE and inspect(job).persistent:
-        # A commit may have expired the previous status on this instance.
-        old_status = job.status
+    if old_status is NO_VALUE:
+        state = inspect(job)
+        if state.persistent:
+            # Reload an expired status without flushing the caller's pending work.
+            with state.session.no_autoflush:
+                old_status = job.status
     if new_status != old_status:
         if new_status in [
             JobStatus.finished,
