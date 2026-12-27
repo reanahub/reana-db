@@ -896,12 +896,24 @@ def test_job_end_time(session, run_workflow, status):
     assert job.finished_at is None
 
     job.status = status
+    session.flush()
+    session.rollback()
+    assert job.status == JobStatus.running
+    assert job.finished_at is None
+
+    job.status = status
     session.commit()
     session.refresh(job)
     assert job.status == status
     assert job.started_at == started_at
     assert job.finished_at is not None
     assert job.finished_at >= started_at
+
+    finished_at = job.finished_at
+    session.expire(job)
+    job.status = status
+    session.commit()
+    assert job.finished_at == finished_at
 
 
 @pytest.mark.parametrize(
