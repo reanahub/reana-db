@@ -61,10 +61,12 @@ from sqlalchemy import (
     UniqueConstraint,
     event,
     func,
+    inspect,
     or_,
     text,
 )
 from sqlalchemy.orm import declarative_base
+from sqlalchemy.orm.attributes import NO_VALUE
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import relationship, backref
 from sqlalchemy_utils import JSONType, UUIDType
@@ -995,18 +997,21 @@ class Job(Base, Timestamp):
 @event.listens_for(Job.status, "set")
 def job_status_change_listener(job, new_status, old_status, initiator):
     """Job status change listener."""
+    if old_status is NO_VALUE:
+        state = inspect(job)
+        if state.persistent:
+            # Reload an expired status without flushing the caller's pending work.
+            with state.session.no_autoflush:
+                old_status = job.status
     if new_status != old_status:
-        from .database import Session
-
         if new_status in [
             JobStatus.finished,
             JobStatus.failed,
+            JobStatus.stopped,
         ]:
             job.finished_at = datetime.now()
         elif new_status in [JobStatus.running]:
             job.started_at = datetime.now()
-
-        Session.commit()
 
 
 class JobCache(Base, Timestamp):

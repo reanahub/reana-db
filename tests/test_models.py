@@ -27,6 +27,7 @@ from reana_db.models import (
     ALLOWED_WORKFLOW_STATUS_TRANSITIONS,
     AuditLogAction,
     InteractiveSession,
+    Job,
     Resource,
     ResourceUnit,
     ResourceType,
@@ -880,6 +881,58 @@ def test_all_users_disk_quota_usage_update(
 def test_human_readable_unit_values(unit, value, human_readable_string):
     """Test converting units from canonical values to human-readable string."""
     assert ResourceUnit.human_readable_unit(unit, value) == human_readable_string
+
+
+@pytest.mark.parametrize(
+    "status", [JobStatus.finished, JobStatus.failed, JobStatus.stopped]
+)
+def test_job_end_time(session, run_workflow, status):
+    """Persist the end time for every terminal state without changing the start."""
+    workflow = run_workflow(finish=False)
+    job = Job(workflow_uuid=workflow.id_, status=JobStatus.running)
+    session.add(job)
+    session.commit()
+    started_at = job.started_at
+    assert job.finished_at is None
+
+    job.status = status
+    session.flush()
+    session.rollback()
+    assert job.status == JobStatus.running
+    assert job.finished_at is None
+
+    job.status = status
+    session.commit()
+    session.refresh(job)
+    assert job.status == status
+    assert job.started_at == started_at
+    assert job.finished_at is not None
+    assert job.finished_at >= started_at
+
+    finished_at = job.finished_at
+    session.expire(job)
+    job.status = status
+    session.commit()
+    assert job.finished_at == finished_at
+
+
+def test_expired_job_status_does_not_flush_pending_jobs(run_workflow):
+    """Changing an expired status must leave incomplete jobs pending."""
+    workflow = run_workflow(finish=False)
+    independent_session = sessionmaker(bind=database.engine, autoflush=True)
+    with independent_session() as session:
+        job = Job(workflow_uuid=workflow.id_, status=JobStatus.running)
+        session.add(job)
+        session.flush()
+        session.expire(job)
+
+        pending = Job()  # The caller has yet to assign its workflow.
+        session.add(pending)
+        job.status = JobStatus.stopped
+
+        assert pending in session.new
+        assert session.autoflush
+        assert job.finished_at is not None
 
 
 @pytest.mark.parametrize(
