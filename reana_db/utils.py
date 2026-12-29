@@ -21,7 +21,7 @@ from reana_db.config import (
     WORKFLOW_TERMINATION_QUOTA_UPDATE_POLICY,
 )
 from sqlalchemy import func, inspect
-from sqlalchemy.orm import defer, load_only
+from sqlalchemy.orm import defer
 
 
 def build_workspace_path(user_id, workflow_id=None, workspace_root_path=None):
@@ -408,8 +408,69 @@ def should_skip_quota_update(resource_type) -> bool:
     )
 
 
+def _finish_quota_update(commit: bool) -> None:
+    """Commit a quota update, or flush it into the caller's transaction."""
+    from reana_db.database import Session
+
+    if commit:
+        Session.commit()
+    else:
+        Session.flush()
+
+
+def _lock_user_resource(user_id, resource_id):
+    """Lock and reload the quota usage row of a user, if it exists.
+
+    The row stays locked until the transaction ends, so that concurrent
+    updates of the same user total are applied one after the other.
+    """
+    from reana_db.database import Session
+    from reana_db.models import UserResource
+
+    return (
+        Session.query(UserResource)
+        .filter_by(user_id=user_id, resource_id=resource_id)
+        .with_for_update(key_share=True)
+        .populate_existing()
+        .one_or_none()
+    )
+
+
+def _lock_workflow_resource(workflow_id, resource_id):
+    """Lock and reload the quota usage row of a workflow, if it exists.
+
+    A missing row cannot be locked, so lock the workflow row first and look
+    again; this serialises concurrent writers that would create the row.
+    """
+    from reana_db.database import Session
+    from reana_db.models import Workflow, WorkflowResource
+
+    def _query():
+        return (
+            Session.query(WorkflowResource)
+            .filter_by(workflow_id=workflow_id, resource_id=resource_id)
+            .with_for_update(key_share=True)
+            .populate_existing()
+            .one_or_none()
+        )
+
+    workflow_resource = _query()
+    if workflow_resource is None:
+        (
+            Session.query(Workflow.id_)
+            .filter(Workflow.id_ == workflow_id)
+            .with_for_update(key_share=True)
+            .one_or_none()
+        )
+        workflow_resource = _query()
+    return workflow_resource
+
+
 def update_users_disk_quota(
-    user=None, bytes_to_sum: Optional[int] = None, override_policy_checks: bool = False
+    user=None,
+    bytes_to_sum: Optional[int] = None,
+    override_policy_checks: bool = False,
+    commit: bool = True,
 ) -> None:
     """Update users disk quota usage.
 
@@ -426,12 +487,13 @@ def update_users_disk_quota(
 
     :param override_policy_checks: Whether to update the disk quota without checking the
         update policy.
+    :param commit: Whether to commit each user's update; if False, flush it into
+        the caller's transaction, which keeps the user rows locked until it ends.
     """
     from reana_db.database import Session
     from reana_db.models import (
         ResourceType,
         User,
-        UserResource,
         Workflow,
         WorkflowResource,
     )
@@ -444,11 +506,9 @@ def update_users_disk_quota(
     users = [user] if user else Session.query(User).all()
     timer = Timer("User disk quota usage update", total=len(users))
     for u in users:
-        user_resource_quota = (
-            Session.query(UserResource)
-            .filter_by(user_id=u.id_, resource_id=disk_resource.id_)
-            .one()
-        )
+        user_resource_quota = _lock_user_resource(u.id_, disk_resource.id_)
+        if user_resource_quota is None:
+            raise Exception(f"User {u.id_} has no disk quota.")
         if bytes_to_sum is not None:
             updated_quota_usage = user_resource_quota.quota_used + bytes_to_sum
             if updated_quota_usage < 0:
@@ -481,19 +541,23 @@ def update_users_disk_quota(
             if not disk_usage_bytes:
                 disk_usage_bytes = 0
             user_resource_quota.quota_used = disk_usage_bytes
-        Session.commit()
+        _finish_quota_update(commit)
         timer.count_event()
 
 
-def update_workflow_cpu_quota(workflow, override_policy_checks: bool = False) -> int:
+def update_workflow_cpu_quota(
+    workflow, override_policy_checks: bool = False, commit: bool = True
+) -> int:
     """Update workflow CPU quota based on started and finished/stopped times.
 
     :param override_policy_checks: Whether to update the CPU quota without checking
         the update policy.
+    :param commit: Whether to commit the update; if False, flush it into the
+        caller's transaction, which keeps the workflow row locked until it ends.
     :return: Workflow running time in milliseconds if workflow has terminated, else 0.
     """
     from reana_db.database import Session
-    from reana_db.models import ResourceType, UserResource, WorkflowResource
+    from reana_db.models import ResourceType, WorkflowResource
 
     if not override_policy_checks and should_skip_quota_update(ResourceType.cpu):
         return 0
@@ -506,11 +570,7 @@ def update_workflow_cpu_quota(workflow, override_policy_checks: bool = False) ->
         # WorkflowResource might exist already if the cluster
         # follows a combined termination + periodic policy (eg. created
         # by the status listener, revisited by the cronjob)
-        workflow_resource = (
-            Session.query(WorkflowResource)
-            .filter_by(workflow_id=workflow.id_, resource_id=cpu_resource.id_)
-            .one_or_none()
-        )
+        workflow_resource = _lock_workflow_resource(workflow.id_, cpu_resource.id_)
         if workflow_resource:
             workflow_resource.quota_used = cpu_milliseconds
         else:
@@ -520,7 +580,7 @@ def update_workflow_cpu_quota(workflow, override_policy_checks: bool = False) ->
                 quota_used=cpu_milliseconds,
             )
             Session.add(workflow_resource)
-        Session.commit()
+        _finish_quota_update(commit)
         return cpu_milliseconds
     return 0
 
@@ -651,7 +711,9 @@ def update_workflows_cpu_quota(override_policy_checks: bool = False) -> None:
         timer.count_event()
 
 
-def update_users_cpu_quota(user=None, override_policy_checks: bool = False) -> None:
+def update_users_cpu_quota(
+    user=None, override_policy_checks: bool = False, commit: bool = True
+) -> None:
     """Update users CPU quota usage.
 
     For users with periodic CPU enabled, advance the active quota
@@ -662,6 +724,8 @@ def update_users_cpu_quota(user=None, override_policy_checks: bool = False) -> N
     :type user: reana_db.models.User
     :param override_policy_checks: Whether to update the CPU quota without checking
         the update policy.
+    :param commit: Whether to commit each user's update; if False, flush it into
+        the caller's transaction, which keeps the user rows locked until it ends.
     """
     from reana_db.database import Session
     from reana_db.models import (
@@ -681,15 +745,21 @@ def update_users_cpu_quota(user=None, override_policy_checks: bool = False) -> N
     # not yet linked to an identity) has a ``UserResource`` row -- so this
     # avoids a full ``user_`` table scan and one quota lookup per account.
     # ``UserResource.user_id`` is all the per-user identity the loop needs,
-    # so no ``User`` row is materialised.
-    quota_query = Session.query(UserResource).filter_by(resource_id=cpu_resource.id_)
+    # so no ``User`` row is materialised. Each row is locked and reloaded only
+    # when its turn comes, since every commit releases the locks.
+    quota_query = Session.query(UserResource.user_id).filter_by(
+        resource_id=cpu_resource.id_
+    )
     if user:
         quota_query = quota_query.filter_by(user_id=user.id_)
-    user_resource_quotas = quota_query.all()
+    owner_ids = [row.user_id for row in quota_query.all()]
 
-    timer_user = Timer("User CPU quota usage update", total=len(user_resource_quotas))
-    for user_resource_quota in user_resource_quotas:
-        owner_id = user_resource_quota.user_id
+    timer_user = Timer("User CPU quota usage update", total=len(owner_ids))
+    for owner_id in owner_ids:
+        user_resource_quota = _lock_user_resource(owner_id, cpu_resource.id_)
+        if user_resource_quota is None:
+            timer_user.count_event()
+            continue
 
         _advance_user_cpu_quota_period_if_needed(user_resource_quota)
 
@@ -698,16 +768,14 @@ def update_users_cpu_quota(user=None, override_policy_checks: bool = False) -> N
         )
 
         if quota_period_start_at:
+            # Read the times as columns rather than as workflow instances,
+            # which the session may have loaded before another transaction
+            # ended the workflow.
             workflows = (
-                Session.query(Workflow)
-                .options(
-                    load_only(
-                        Workflow.run_started_at,
-                        Workflow.run_finished_at,
-                        Workflow.run_stopped_at,
-                    ),
-                    defer(Workflow.logs),
-                    defer(Workflow.reana_specification),
+                Session.query(
+                    Workflow.run_started_at,
+                    Workflow.run_finished_at,
+                    Workflow.run_stopped_at,
                 )
                 .filter_by(owner_id=owner_id)
                 .all()
@@ -731,7 +799,7 @@ def update_users_cpu_quota(user=None, override_policy_checks: bool = False) -> N
             if not cpu_milliseconds:
                 cpu_milliseconds = 0
         user_resource_quota.quota_used = cpu_milliseconds
-        Session.commit()
+        _finish_quota_update(commit)
         timer_user.count_event()
 
 
@@ -793,33 +861,61 @@ def get_disk_usage_or_zero(workspace_path, override_policy_checks: bool = False)
 
 
 def store_workflow_disk_quota(
-    workflow, bytes_to_sum: Optional[int] = None, override_policy_checks: bool = False
+    workflow,
+    bytes_to_sum: Optional[int] = None,
+    override_policy_checks: bool = False,
+    commit: bool = True,
+    disk_bytes: Optional[int] = None,
 ):
     """
     Update or create disk workflow resource.
 
+    The workspace is measured, when needed, before the workflow's quota row is
+    locked, so that a long measurement does not block other updates.
+
     :param workflow: Workflow whose disk resource usage must be calculated.
     :param bytes_to_sum: Amount of bytes to sum to workflow disk quota,
         if None, `du` will be used to recalculate it.
+    :param disk_bytes: Disk usage of the workspace in bytes, measured by the
+        caller, to store as it is instead of measuring the workspace.
 
     :type workflow: reana_db.models.Workflow
     :type bytes_to_sum: int
+    :type disk_bytes: int
 
     :param override_policy_checks: Whether to update the disk quota without checking the
         update policy.
+    :param commit: Whether to commit the update; if False, flush it into the
+        caller's transaction, which keeps the workflow row locked until it ends.
     """
     from reana_db.database import Session
     from reana_db.models import ResourceType, WorkflowResource
+
+    if bytes_to_sum is not None and disk_bytes is not None:
+        raise ValueError("Pass either bytes_to_sum or disk_bytes, not both.")
 
     if not override_policy_checks and should_skip_quota_update(ResourceType.disk):
         return
 
     disk_resource = get_default_quota_resource(ResourceType.disk.name)
-    workflow_resource = (
-        Session.query(WorkflowResource)
+
+    def _measure():
+        return get_disk_usage_or_zero(
+            workflow.workspace_path,
+            override_policy_checks=override_policy_checks,
+        )
+
+    # A new quota row starts from the measured usage, also for a delta.
+    if disk_bytes is None and (
+        bytes_to_sum is None
+        or Session.query(WorkflowResource)
         .filter_by(workflow_id=workflow.id_, resource_id=disk_resource.id_)
         .one_or_none()
-    )
+        is None
+    ):
+        disk_bytes = _measure()
+
+    workflow_resource = _lock_workflow_resource(workflow.id_, disk_resource.id_)
 
     if workflow_resource:
         if bytes_to_sum is not None:
@@ -834,22 +930,15 @@ def store_workflow_disk_quota(
             else:
                 workflow_resource.quota_used = updated_quota_usage
         else:
-            workflow_resource.quota_used = get_disk_usage_or_zero(
-                workflow.workspace_path,
-                override_policy_checks=override_policy_checks,
-            )
-        Session.commit()
+            workflow_resource.quota_used = disk_bytes
     else:
         workflow_resource = WorkflowResource(
             workflow_id=workflow.id_,
             resource_id=disk_resource.id_,
-            quota_used=get_disk_usage_or_zero(
-                workflow.workspace_path,
-                override_policy_checks=override_policy_checks,
-            ),
+            quota_used=disk_bytes if disk_bytes is not None else _measure(),
         )
         Session.add(workflow_resource)
-        Session.commit()
+    _finish_quota_update(commit)
 
     return workflow_resource
 

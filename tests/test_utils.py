@@ -10,6 +10,7 @@
 
 from __future__ import absolute_import, print_function
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import datetime, timedelta
 from threading import Barrier
 from types import SimpleNamespace
@@ -26,10 +27,12 @@ from reana_db import database
 from reana_db import config as db_config
 from reana_db.models import (
     InteractiveSession,
+    ResourceType,
     User,
     UserResource,
     UserWorkflow,
     Workflow,
+    WorkflowResource,
 )
 from reana_db.secrets import compute_lookup_digest
 from reana_db.utils import (
@@ -39,8 +42,11 @@ from reana_db.utils import (
     _get_current_user_cpu_quota_period_start_at,
     _get_workflow_with_uuid_or_name,
     get_current_quota_period_start_at,
+    get_default_quota_resource,
     split_run_number,
+    store_workflow_disk_quota,
     update_users_cpu_quota,
+    update_users_disk_quota,
     update_workflow_cpu_quota,
     update_workflows_cpu_quota,
     update_workflows_disk_quota,
@@ -286,6 +292,7 @@ def test_update_workflow_cpu_quota_respects_override_policy_checks(monkeypatch):
     monkeypatch.setattr(
         utils, "_get_accounted_workflow_cpu_milliseconds", mock.Mock(return_value=1234)
     )
+    monkeypatch.setattr(utils, "_lock_workflow_resource", mock.Mock(return_value=None))
 
     workflow = SimpleNamespace(id_="workflow-1")
 
@@ -356,7 +363,8 @@ def test_update_users_cpu_quota_override_bypasses_policy_gate(monkeypatch):
     # The override bypasses the gate and refreshes from the CPU quota rows.
     update_users_cpu_quota(user=user, override_policy_checks=True)
 
-    session.query.assert_called_once_with(UserResource)
+    session.query.assert_called_once()
+    assert session.query.call_args.args[0] is UserResource.user_id
     ur_query.filter_by.assert_called_once_with(resource_id="cpu")
     ur_query.filter_by.return_value.filter_by.assert_called_once_with(user_id="user-1")
 
@@ -396,11 +404,20 @@ def test_update_users_cpu_quota_bulk_drives_from_quota_rows(monkeypatch):
         "_get_current_user_cpu_quota_period_start_at",
         mock.Mock(return_value=None),
     )
+    rows_by_user = {row.user_id: row for row in quota_rows}
+    lock_user_resource = mock.Mock(
+        side_effect=lambda user_id, resource_id: rows_by_user[user_id]
+    )
+    monkeypatch.setattr(utils, "_lock_user_resource", lock_user_resource)
 
     update_users_cpu_quota(override_policy_checks=True)
 
-    # Driven from the CPU ``UserResource`` rows...
-    assert session.query.call_args_list[0] == mock.call(UserResource)
+    # Driven from the CPU ``UserResource`` rows, each locked in its turn...
+    assert session.query.call_args_list[0].args[0] is UserResource.user_id
+    assert lock_user_resource.call_args_list == [
+        mock.call("jwt-user", "cpu"),
+        mock.call("legacy-user", "cpu"),
+    ]
     ur_query.filter_by.assert_called_once_with(resource_id="cpu")
     # ...and never from a full ``user_`` table scan (identity check avoids
     # evaluating SQLAlchemy expression equality).
@@ -717,7 +734,6 @@ def test_update_users_cpu_quota_periodic_path_loads_only_needed_fields(monkeypat
     session = mock.MagicMock()
     user_resource_query = mock.MagicMock()
     workflow_query = mock.MagicMock()
-    workflow_options_query = mock.MagicMock()
     timer = mock.MagicMock()
     user = SimpleNamespace(id_="user-1")
     user_resource_quota = SimpleNamespace(
@@ -731,8 +747,7 @@ def test_update_users_cpu_quota_periodic_path_loads_only_needed_fields(monkeypat
     user_resource_query.filter_by.return_value.filter_by.return_value.all.return_value = [
         user_resource_quota
     ]
-    workflow_query.options.return_value = workflow_options_query
-    workflow_options_query.filter_by.return_value.all.return_value = workflows
+    workflow_query.filter_by.return_value.all.return_value = workflows
     session.query.side_effect = [user_resource_query, workflow_query]
 
     monkeypatch.setattr(database, "Session", session)
@@ -755,18 +770,19 @@ def test_update_users_cpu_quota_periodic_path_loads_only_needed_fields(monkeypat
         "_get_accounted_workflow_cpu_milliseconds",
         mock.Mock(side_effect=[100, 200]),
     )
-    monkeypatch.setattr(utils, "load_only", mock.Mock(return_value="load_only_option"))
-    defer_mock = mock.Mock(side_effect=["defer_logs", "defer_reana_specification"])
-    monkeypatch.setattr(utils, "defer", defer_mock)
+    monkeypatch.setattr(
+        utils, "_lock_user_resource", mock.Mock(return_value=user_resource_quota)
+    )
 
     update_users_cpu_quota(user=user, override_policy_checks=True)
 
-    workflow_query.options.assert_called_once_with(
-        "load_only_option",
-        "defer_logs",
-        "defer_reana_specification",
-    )
-    workflow_options_query.filter_by.assert_called_once_with(owner_id="user-1")
+    workflow_columns = session.query.call_args_list[1].args
+    assert [column.key for column in workflow_columns] == [
+        "run_started_at",
+        "run_finished_at",
+        "run_stopped_at",
+    ]
+    workflow_query.filter_by.assert_called_once_with(owner_id="user-1")
     assert user_resource_quota.quota_used == 300
     session.commit.assert_called_once()
     timer.count_event.assert_called_once()
@@ -823,6 +839,9 @@ def test_store_workflow_disk_quota_override_bypasses_policy_gates(monkeypatch):
         utils,
         "get_disk_usage",
         mock.Mock(return_value=[{"size": {"raw": 294912}}]),
+    )
+    monkeypatch.setattr(
+        utils, "_lock_workflow_resource", mock.Mock(return_value=workflow_resource)
     )
 
     workflow = SimpleNamespace(id_="workflow-1", workspace_path="/var/reana/workflow-1")
@@ -991,3 +1010,220 @@ def test_get_workflow_with_uuid_or_name_prefers_own_over_several_shares(
         assert _get_workflow_with_uuid_or_name(name, user_uuid, True) == own
     with pytest.raises(ValueError, match="does not exist"):
         _get_workflow_with_uuid_or_name("analysis.2", user_uuid, True)
+
+
+def _quota_used(session, model, resource_type, **keys):
+    """Return the committed quota usage of a user or a workflow, if any."""
+    resource = get_default_quota_resource(resource_type.name)
+    session.expire_all()
+    row = session.query(model).filter_by(resource_id=resource.id_, **keys).one_or_none()
+    return row.quota_used if row else None
+
+
+def _in_own_session(function):
+    """Run ``function`` with the thread's own database session, then close it."""
+    try:
+        return function()
+    finally:
+        database.Session.remove()
+
+
+def test_quota_updates_can_join_the_callers_transaction(session, new_user):
+    """Flush quota updates into the caller's transaction when asked to."""
+    workflow = _new_workflow(session, new_user)
+    user_disk = _quota_used(
+        session, UserResource, ResourceType.disk, user_id=new_user.id_
+    )
+    user_cpu = _quota_used(
+        session, UserResource, ResourceType.cpu, user_id=new_user.id_
+    )
+    workflow.run_started_at = datetime.now() - timedelta(seconds=10)
+    workflow.run_finished_at = datetime.now()
+
+    store_workflow_disk_quota(
+        workflow, disk_bytes=123, override_policy_checks=True, commit=False
+    )
+    update_users_disk_quota(new_user, override_policy_checks=True, commit=False)
+    update_workflow_cpu_quota(workflow, override_policy_checks=True, commit=False)
+    update_users_cpu_quota(new_user, override_policy_checks=True, commit=False)
+    disk = get_default_quota_resource(ResourceType.disk.name)
+    assert (
+        session.query(WorkflowResource.quota_used)
+        .filter_by(workflow_id=workflow.id_, resource_id=disk.id_)
+        .scalar()
+        == 123
+    )
+
+    session.rollback()
+
+    assert (
+        _quota_used(
+            session, WorkflowResource, ResourceType.disk, workflow_id=workflow.id_
+        )
+        is None
+    )
+    assert (
+        _quota_used(
+            session, WorkflowResource, ResourceType.cpu, workflow_id=workflow.id_
+        )
+        is None
+    )
+    assert (
+        _quota_used(session, UserResource, ResourceType.disk, user_id=new_user.id_)
+        == user_disk
+    )
+    assert (
+        _quota_used(session, UserResource, ResourceType.cpu, user_id=new_user.id_)
+        == user_cpu
+    )
+
+
+def test_store_workflow_disk_quota_stores_bytes_measured_by_caller(
+    session, new_user, monkeypatch
+):
+    """Store the caller's measurement as it is, for a new and an existing row."""
+    workflow = _new_workflow(session, new_user)
+    monkeypatch.setattr(
+        utils, "get_disk_usage_or_zero", mock.Mock(side_effect=AssertionError)
+    )
+
+    store_workflow_disk_quota(workflow, disk_bytes=4096, override_policy_checks=True)
+    assert (
+        _quota_used(
+            session, WorkflowResource, ResourceType.disk, workflow_id=workflow.id_
+        )
+        == 4096
+    )
+    store_workflow_disk_quota(workflow, disk_bytes=1024, override_policy_checks=True)
+    assert (
+        _quota_used(
+            session, WorkflowResource, ResourceType.disk, workflow_id=workflow.id_
+        )
+        == 1024
+    )
+
+    with pytest.raises(ValueError):
+        store_workflow_disk_quota(
+            workflow, bytes_to_sum=1, disk_bytes=1, override_policy_checks=True
+        )
+
+
+def test_store_workflow_disk_quota_measures_before_locking(monkeypatch):
+    """Measure the workspace before locking the workflow's quota row."""
+    calls = mock.Mock()
+    calls.measure.return_value = 2048
+    calls.lock.return_value = SimpleNamespace(quota_used=0)
+    monkeypatch.setattr(database, "Session", mock.MagicMock())
+    monkeypatch.setattr(
+        utils,
+        "get_default_quota_resource",
+        mock.Mock(return_value=SimpleNamespace(id_="disk")),
+    )
+    monkeypatch.setattr(utils, "get_disk_usage_or_zero", calls.measure)
+    monkeypatch.setattr(utils, "_lock_workflow_resource", calls.lock)
+
+    workflow = SimpleNamespace(id_="workflow-1", workspace_path="/var/reana/workflow-1")
+    store_workflow_disk_quota(workflow, override_policy_checks=True)
+
+    assert [call[0] for call in calls.mock_calls] == ["measure", "lock"]
+    assert calls.lock.return_value.quota_used == 2048
+
+
+def test_concurrent_user_disk_updates_add_up(session, new_user):
+    """Apply concurrent updates of a user's disk usage one after the other."""
+    user_disk = _quota_used(
+        session, UserResource, ResourceType.disk, user_id=new_user.id_
+    )
+    user = SimpleNamespace(id_=new_user.id_)
+
+    update_users_disk_quota(
+        user, bytes_to_sum=100, override_policy_checks=True, commit=False
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        other = executor.submit(
+            _in_own_session,
+            lambda: update_users_disk_quota(
+                user, bytes_to_sum=50, override_policy_checks=True
+            ),
+        )
+        try:
+            with pytest.raises(FuturesTimeoutError):
+                other.result(timeout=0.5)
+            session.commit()
+        finally:
+            # Release the locks if the test failed, so that the thread ends.
+            session.rollback()
+        other.result(timeout=10)
+
+    assert (
+        _quota_used(session, UserResource, ResourceType.disk, user_id=new_user.id_)
+        == user_disk + 150
+    )
+
+
+def test_concurrent_workflow_terminations_sum_user_disk_usage(session, new_user):
+    """Recalculate a user's disk usage after a concurrent recalculation ends."""
+    first = _new_workflow(session, new_user)
+    second = _new_workflow(session, new_user)
+    user = SimpleNamespace(id_=new_user.id_)
+    second_workflow = SimpleNamespace(id_=second.id_, workspace_path="unused")
+
+    store_workflow_disk_quota(
+        first, disk_bytes=100, override_policy_checks=True, commit=False
+    )
+    update_users_disk_quota(user, override_policy_checks=True, commit=False)
+
+    def terminate_second():
+        store_workflow_disk_quota(
+            second_workflow, disk_bytes=50, override_policy_checks=True
+        )
+        update_users_disk_quota(user, override_policy_checks=True)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        other = executor.submit(_in_own_session, terminate_second)
+        try:
+            with pytest.raises(FuturesTimeoutError):
+                other.result(timeout=0.5)
+            session.commit()
+        finally:
+            # Release the locks if the test failed, so that the thread ends.
+            session.rollback()
+        other.result(timeout=10)
+
+    assert (
+        _quota_used(session, UserResource, ResourceType.disk, user_id=new_user.id_)
+        == 150
+    )
+
+
+def test_periodic_cpu_usage_counts_workflows_ended_by_others(session, new_user):
+    """Count a workflow that another transaction ended after it was loaded."""
+    cpu = get_default_quota_resource(ResourceType.cpu.name)
+    quota = (
+        session.query(UserResource)
+        .filter_by(user_id=new_user.id_, resource_id=cpu.id_)
+        .one()
+    )
+    quota.quota_period_months = 1
+    quota.quota_period_start_at = datetime.utcnow() - timedelta(days=1)
+    workflow = _new_workflow(session, new_user)
+    workflow.run_started_at = datetime.now() - timedelta(minutes=1)
+    session.commit()
+    workflow_id = workflow.id_
+    ended_at = workflow.run_started_at + timedelta(seconds=7)
+    assert workflow.run_finished_at is None
+
+    def end_workflow():
+        ended = database.Session.query(Workflow).filter_by(id_=workflow_id).one()
+        ended.run_finished_at = ended_at
+        database.Session.commit()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        executor.submit(_in_own_session, end_workflow).result(timeout=10)
+    update_users_cpu_quota(user=new_user, override_policy_checks=True, commit=False)
+    session.commit()
+
+    assert (
+        _quota_used(session, UserResource, ResourceType.cpu, user_id=new_user.id_)
+        == 7000
+    )
