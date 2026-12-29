@@ -994,10 +994,11 @@ class Job(Base, Timestamp):
 
 @event.listens_for(Job.status, "set")
 def job_status_change_listener(job, new_status, old_status, initiator):
-    """Job status change listener."""
-    if new_status != old_status:
-        from .database import Session
+    """Set the start or end time of a job when its status changes.
 
+    The times are stored together with the status when the caller commits.
+    """
+    if new_status != old_status:
         if new_status in [
             JobStatus.finished,
             JobStatus.failed,
@@ -1005,8 +1006,6 @@ def job_status_change_listener(job, new_status, old_status, initiator):
             job.finished_at = datetime.now()
         elif new_status in [JobStatus.running]:
             job.started_at = datetime.now()
-
-        Session.commit()
 
 
 class JobCache(Base, Timestamp):

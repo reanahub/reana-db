@@ -27,6 +27,7 @@ from reana_db.models import (
     ALLOWED_WORKFLOW_STATUS_TRANSITIONS,
     AuditLogAction,
     InteractiveSession,
+    Job,
     Resource,
     ResourceUnit,
     ResourceType,
@@ -914,6 +915,33 @@ def test_should_cleanup_job(
                 s in caplog.text
                 for s in REANA_RUNTIME_KUBERNETES_KEEP_ALIVE_JOBS_WITH_STATUSES
             )
+
+
+def test_job_status_change_sets_times_without_committing(db, session, new_user):
+    """Store job times with the status, and only when the caller commits."""
+    workflow = _make_workflow(session, new_user.id_, ["kubernetes"], RunStatus.running)
+
+    workflow.logs = "staged"
+    job = Job(workflow_uuid=workflow.id_, status=JobStatus.created)
+    session.rollback()
+    assert workflow.logs == ""
+
+    session.add(job)
+    session.commit()
+    job.status = JobStatus.running
+    assert job.started_at is not None
+    workflow.logs = "staged"
+    session.rollback()
+    assert job.status == JobStatus.created
+    assert job.started_at is None
+    assert workflow.logs == ""
+
+    job.status = JobStatus.running
+    job.status = JobStatus.finished
+    session.commit()
+    session.expire_all()
+    assert job.started_at is not None
+    assert job.finished_at >= job.started_at
 
 
 def _make_workflow(session, owner_id, compute_backends, status, uses_dask=False):
