@@ -842,6 +842,197 @@ def update_workspace_retention_rules(rules, status, commit: bool = True) -> None
         Session.commit()
 
 
+def lock_workflows(workflow_ids):
+    """Lock and reload workflows for a status change, in a consistent order.
+
+    The rows stay locked until the transaction ends. Lock the workflows before
+    staging any other change on them, since reloading discards changes that
+    have not been flushed yet.
+
+    :param workflow_ids: UUIDs of the workflows to lock.
+    :return: The locked workflows found, ordered by UUID.
+    """
+    from reana_db.database import Session
+    from reana_db.models import Workflow
+
+    workflow_ids = list(workflow_ids)
+    if not workflow_ids:
+        return []
+    return (
+        Session.query(Workflow)
+        .filter(Workflow.id_.in_(workflow_ids))
+        .order_by(Workflow.id_)
+        .with_for_update(key_share=True)
+        .populate_existing()
+        .all()
+    )
+
+
+def lock_workflow(workflow):
+    """Lock and reload a workflow for a status change.
+
+    See :func:`lock_workflows`.
+
+    :param workflow: Workflow to lock.
+    :return: The locked workflow.
+    """
+    from reana_db.database import Session
+    from reana_db.models import Workflow
+
+    return (
+        Session.query(Workflow)
+        .filter(Workflow.id_ == workflow.id_)
+        .with_for_update(key_share=True)
+        .populate_existing()
+        .one()
+    )
+
+
+def measure_termination_disk_usage(workflow) -> Optional[int]:
+    """Measure a workspace for the disk quota update when a workflow ends.
+
+    Measure before locking the workflow, and pass the result to
+    :func:`change_workflow_status` as ``disk_bytes``.
+
+    :param workflow: Workflow whose workspace to measure.
+    :return: Disk usage in bytes, or None if the termination quota update policy
+        does not include disk or if the measurement fails.
+    """
+    from reana_db.models import ResourceType
+
+    if ResourceType.disk.name not in WORKFLOW_TERMINATION_QUOTA_UPDATE_POLICY:
+        return None
+    try:
+        return get_disk_usage_or_zero(
+            workflow.workspace_path, override_policy_checks=True
+        )
+    except Exception:
+        logging.exception(
+            f"Could not measure the workspace of workflow {workflow.id_}; "
+            "its disk quota is not updated."
+        )
+        return None
+
+
+def _update_quotas_in_savepoint(resource_name, workflow, update) -> None:
+    """Run a quota update in a savepoint, logging and undoing it if it fails."""
+    from reana_db.database import Session
+
+    try:
+        with Session.begin_nested():
+            update()
+    except Exception:
+        logging.exception(
+            f"Could not update the {resource_name} quota of workflow "
+            f"{workflow.id_}; the status change is kept."
+        )
+
+
+def change_workflow_status(
+    workflow,
+    status,
+    *,
+    allowed_from=None,
+    terminated_at: Optional[datetime] = None,
+    disk_bytes: Optional[int] = None,
+) -> bool:
+    """Change the status of a locked workflow in the caller's transaction.
+
+    Lock the workflow first with :func:`lock_workflow` or
+    :func:`lock_workflows`. The new status, its start or end time and the
+    activated workspace retention rules are flushed but not committed, so that
+    the caller commits or rolls them back together with its own changes.
+
+    When the workflow ends, the CPU and disk quotas named in the termination
+    quota update policy are updated in the same transaction, each in a
+    savepoint: a failed quota update is logged and undone, and the status
+    change stays. The disk quota is updated only when ``disk_bytes`` is given;
+    see :func:`measure_termination_disk_usage`.
+
+    :param workflow: Workflow to change, locked in the current transaction.
+    :param status: New status.
+    :param allowed_from: Statuses from which the change is allowed, for
+        operations with their own rules such as starting a workflow; by
+        default, the allowed workflow status transitions apply.
+    :param terminated_at: End time of a finished, failed or stopped workflow,
+        stored as its finish time, and also as its stop time when stopped; by
+        default, the current time.
+    :param disk_bytes: Disk usage of the workspace in bytes, measured before
+        locking the workflow.
+    :return: Whether the status changed. Setting the current status again, such
+        as ``running`` for a progress update, changes nothing.
+    :raises reana_db.models.WorkflowStatusTransitionError: If the change is not
+        allowed.
+    :raises ValueError: If the workflow does not belong to the current session.
+    """
+    from reana_db.database import Session
+    from reana_db.models import (
+        ResourceType,
+        RunStatus,
+        WorkflowStatusTransitionError,
+        _marked_status_assignment,
+    )
+
+    state = inspect(workflow)
+    if not state.persistent or state.session is not Session():
+        raise ValueError(
+            "Use the locked workflow returned by lock_workflow() or "
+            "lock_workflows()."
+        )
+
+    current_status = workflow.status
+    if allowed_from is not None:
+        allowed = current_status in allowed_from
+    else:
+        allowed = workflow.can_transition_to(status)
+    if not allowed:
+        raise WorkflowStatusTransitionError(
+            f"Workflow {workflow.id_} cannot change from status "
+            f"{current_status.name} to {status.name}."
+        )
+    if status == current_status:
+        return False
+
+    with _marked_status_assignment(workflow):
+        workflow.status = status
+    now = datetime.now()
+    if status in [RunStatus.finished, RunStatus.failed, RunStatus.stopped]:
+        workflow.run_finished_at = terminated_at or now
+        if status == RunStatus.stopped:
+            workflow.run_stopped_at = workflow.run_finished_at
+    elif status == RunStatus.running:
+        workflow.run_started_at = now
+    if status in [RunStatus.finished, RunStatus.failed]:
+        workflow.activate_workspace_retention_rules(commit=False)
+    Session.flush()
+
+    if status in [RunStatus.finished, RunStatus.failed, RunStatus.stopped]:
+        if ResourceType.cpu.name in WORKFLOW_TERMINATION_QUOTA_UPDATE_POLICY:
+            _update_quotas_in_savepoint(
+                "CPU",
+                workflow,
+                lambda: (
+                    update_workflow_cpu_quota(workflow, commit=False),
+                    update_users_cpu_quota(user=workflow.owner, commit=False),
+                ),
+            )
+        if (
+            ResourceType.disk.name in WORKFLOW_TERMINATION_QUOTA_UPDATE_POLICY
+            and disk_bytes is not None
+        ):
+            _update_quotas_in_savepoint(
+                "disk",
+                workflow,
+                lambda: (
+                    store_workflow_disk_quota(
+                        workflow, disk_bytes=disk_bytes, commit=False
+                    ),
+                    update_users_disk_quota(user=workflow.owner, commit=False),
+                ),
+            )
+    return True
+
+
 def get_disk_usage_or_zero(workspace_path, override_policy_checks: bool = False) -> int:
     """Get disk usage for the workspace if exists, zero if not."""
     from reana_db.models import ResourceType

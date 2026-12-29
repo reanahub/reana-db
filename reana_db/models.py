@@ -13,7 +13,10 @@ from __future__ import absolute_import
 import enum
 import logging
 import math
+import os
+import sys
 import uuid
+from contextlib import contextmanager
 from datetime import date, datetime, time
 from functools import reduce
 from typing import Dict, List, Tuple
@@ -44,6 +47,7 @@ from reana_db.utils import (
     update_workflow_cpu_quota,
     update_workspace_retention_rules,
 )
+import sqlalchemy
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -61,6 +65,7 @@ from sqlalchemy import (
     UniqueConstraint,
     event,
     func,
+    inspect,
     or_,
     text,
 )
@@ -377,6 +382,10 @@ ALLOWED_WORKFLOW_STATUS_TRANSITIONS = [
     (RunStatus.finished, RunStatus.deleted),
     (RunStatus.finished, RunStatus.running),
 ]
+
+
+class WorkflowStatusTransitionError(Exception):
+    """A workflow cannot change from its current status to the requested one."""
 
 
 class JobStatus(CleanUpDependingOnStatusMixin, enum.Enum):
@@ -920,9 +929,55 @@ class Workflow(Base, Timestamp, QuotaBase):
         Session.commit()
 
 
-@event.listens_for(Workflow.status, "set")
-def workflow_status_change_listener(workflow, new_status, old_status, initiator):
-    """Workflow status change listener."""
+_STATUS_CHANGE_MARKER = "reana_db.status_change"
+"""Key marking, in a workflow's instance state, an assignment by REANA-DB."""
+
+_SQLALCHEMY_DIRECTORY = os.path.dirname(sqlalchemy.__file__)
+
+_reported_status_assignment_sites = set()
+"""Code locations already reported for changing a status directly."""
+
+
+@contextmanager
+def _marked_status_assignment(workflow):
+    """Mark the status assignments to ``workflow`` as made by REANA-DB itself."""
+    info = inspect(workflow).info
+    info[_STATUS_CHANGE_MARKER] = True
+    try:
+        yield
+    finally:
+        info.pop(_STATUS_CHANGE_MARKER, None)
+
+
+def _status_assignment_site():
+    """Return the file and line outside REANA-DB that assigns a status."""
+    frame = sys._getframe(1)
+    while frame is not None:
+        filename = frame.f_code.co_filename
+        if filename != __file__ and not filename.startswith(_SQLALCHEMY_DIRECTORY):
+            return filename, frame.f_lineno
+        frame = frame.f_back
+    return None, None
+
+
+def _report_direct_status_assignment(state, new_status):
+    """Warn, once per code location, about a status set outside the helper."""
+    site = _status_assignment_site()
+    if site in _reported_status_assignment_sites:
+        return
+    _reported_status_assignment_sites.add(site)
+    logging.warning(
+        "Status of stored workflow %s set to %s directly at %s:%s; use "
+        "reana_db.utils.change_workflow_status() to store it with its times, "
+        "retention rules and quotas in the caller's transaction.",
+        state.identity[0],
+        getattr(new_status, "name", new_status),
+        *site,
+    )
+
+
+def _legacy_status_change(workflow, new_status):
+    """Store the times, retention rules and quotas of a status, each committed."""
 
     def _update_disk_quota(workflow):
         if ResourceType.disk.name not in WORKFLOW_TERMINATION_QUOTA_UPDATE_POLICY:
@@ -957,6 +1012,25 @@ def workflow_status_change_listener(workflow, new_status, old_status, initiator)
     elif new_status in [RunStatus.deleted]:
         _update_disk_quota(workflow)
 
+
+@event.listens_for(Workflow.status, "set")
+def workflow_status_change_listener(workflow, new_status, old_status, initiator):
+    """Guard the status changes of stored workflows.
+
+    Production code changes the status of a stored workflow through
+    :func:`reana_db.utils.change_workflow_status`, which marks its own
+    assignment and stores the times, retention rules and quotas together with
+    the status in the caller's transaction. Any other assignment to a stored
+    workflow is reported once per code location and keeps the previous
+    behaviour, which commits each of these changes separately. Constructing a
+    workflow keeps the previous behaviour without a warning.
+    """
+    state = inspect(workflow)
+    if state.info.get(_STATUS_CHANGE_MARKER):
+        return new_status
+    if state.has_identity:
+        _report_direct_status_assignment(state, new_status)
+    _legacy_status_change(workflow, new_status)
     return new_status
 
 

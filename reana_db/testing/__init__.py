@@ -31,9 +31,11 @@ from .fixtures import (
     user1,
     user2,
 )
+from .workflows import force_workflow_status
 
 __all__ = (
     "app",
+    "force_workflow_status",
     "sample_condition_for_requeueing_workflows",
     "sample_condition_for_starting_queued_workflows",
     "sample_serial_workflow_in_db",
