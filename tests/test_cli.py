@@ -11,6 +11,7 @@
 from datetime import datetime
 from types import SimpleNamespace
 
+import click
 import mock
 import pytest
 from click.testing import CliRunner
@@ -197,3 +198,68 @@ def test_init_default_period_dry_run_reports_without_writing(monkeypatch):
     assert user_resource.quota_period_months is None
     assert user_resource.quota_period_start_at is None
     session.commit.assert_not_called()
+
+
+def test_print_heading(capsys):
+    """Test progress headings are printed to stdout."""
+    cli_module._print_heading("Migrating secret key...")
+
+    captured = capsys.readouterr()
+
+    assert captured.out == "==> Migrating secret key...\n"
+    assert captured.err == ""
+
+
+def test_print_warning(capsys):
+    """Test warnings are printed to stderr."""
+    cli_module._print_warning("Resource already exists.")
+
+    captured = capsys.readouterr()
+
+    assert captured.err == "Warning: Resource already exists.\n"
+    assert captured.out == ""
+
+
+def test_print_error(capsys):
+    """Test errors are printed to stderr."""
+    cli_module._print_error("Operation failed.")
+
+    captured = capsys.readouterr()
+
+    assert captured.err == "Error: Operation failed.\n"
+    assert captured.out == ""
+
+
+def test_no_color(monkeypatch, capsys):
+    """Test NO_COLOR disables styling even on a terminal."""
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("sys.stderr.isatty", lambda: True)
+
+    cli_module._print_heading("Updating quotas")
+    cli_module._print_warning("Resource already exists.")
+    cli_module._print_error("Operation failed.")
+
+    captured = capsys.readouterr()
+
+    assert captured.out == "==> Updating quotas\n"
+    assert captured.err == (
+        "Warning: Resource already exists.\n" "Error: Operation failed.\n"
+    )
+
+
+def test_terminal_color(monkeypatch, capsys):
+    """Test terminal output uses colour when enabled."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("sys.stderr.isatty", lambda: True)
+
+    cli_module._print_heading("Updating quotas")
+    cli_module._print_warning("Resource already exists.")
+    cli_module._print_error("Operation failed.")
+
+    captured = capsys.readouterr()
+
+    assert click.style("==>", fg="blue", bold=True) in captured.out
+    assert click.style("Warning:", fg="yellow", bold=True) in captured.err
+    assert click.style("Error:", fg="red", bold=True) in captured.err

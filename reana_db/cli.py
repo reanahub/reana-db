@@ -37,6 +37,35 @@ from reana_db.utils import (
 logging.basicConfig(level=REANA_LOG_LEVEL, format=REANA_LOG_FORMAT)
 
 
+def _print_heading(message: str) -> None:
+    """Print a progress heading."""
+    if sys.stdout.isatty() and not os.getenv("NO_COLOR"):
+        arrow = click.style("==>", fg="blue", bold=True)
+        message = click.style(message, bold=True)
+    else:
+        arrow = "==>"
+
+    click.echo(f"{arrow} {message}")
+
+
+def _print_warning(message: str) -> None:
+    """Print a warning to standard error."""
+    label = "Warning:"
+    if sys.stderr.isatty() and not os.getenv("NO_COLOR"):
+        label = click.style(label, fg="yellow", bold=True)
+
+    click.echo(f"{label} {message}", err=True)
+
+
+def _print_error(message: str) -> None:
+    """Print an error to standard error."""
+    label = "Error:"
+    if sys.stderr.isatty() and not os.getenv("NO_COLOR"):
+        label = click.style(label, fg="red", bold=True)
+
+    click.echo(f"{label} {message}", err=True)
+
+
 @click.group()
 def cli():
     """REANA database commands."""
@@ -46,7 +75,7 @@ def cli():
 def init():
     """Show REANA database migration recipes history."""
     init_db()
-    click.secho("Database initialised.", fg="green")
+    click.echo("Database initialised.")
 
 
 @cli.command()
@@ -70,12 +99,13 @@ def migrate_secret_key(old_key):
     scale reana-server down) for the duration of this command, then scale
     back up once it reports success.
     """
-    click.echo("Migrating secret key...")
+    _print_heading("Migrating secret key...")
 
     try:
         change_key_encrypted_columns(old_key)
     except Exception:
-        logging.exception("Failed to migrate secret key")
+        logging.debug("Failed to migrate secret key", exc_info=True)
+        _print_error("Failed to migrate secret key.")
         sys.exit(1)
 
     click.echo("Successfully migrated secret key")
@@ -274,11 +304,9 @@ def create_default_resources():
         names = [r.name for r in created_resources]
         if len(names) > 1:
             names = [", ".join(names[:-1]) + " and " + names[-1]]
-        click.secho("Created resources: {}.".format(names[0]), fg="green")
+        click.echo("Created resources: {}.".format(names[0]))
     else:
-        click.secho(
-            "No action to be taken: default resources already exist.", fg="yellow"
-        )
+        _print_warning("No action to be taken: default resources already exist.")
 
 
 @quota_group.command()
@@ -291,21 +319,18 @@ def resource_usage_update() -> None:
             if resource == ResourceType.disk:
                 update_workflows_disk_quota(override_policy_checks=True)
                 update_users_disk_quota(override_policy_checks=True)
-                click.secho(
-                    "Disk quota usage updated successfully for all users and workflows.",
-                    fg="green",
+                click.echo(
+                    "Disk quota usage updated successfully for all users and workflows."
                 )
             elif resource == ResourceType.cpu:
                 update_workflows_cpu_quota(override_policy_checks=True)
                 update_users_cpu_quota(override_policy_checks=True)
-                click.secho(
-                    "CPU quota usage updated successfully for all users and workflows.",
-                    fg="green",
+                click.echo(
+                    "CPU quota usage updated successfully for all users and workflows."
                 )
         except Exception as e:
-            click.secho(
-                f"[ERROR]: An error occurred when updating users {resource.name} quota usage: {repr(e)}",
-                fg="red",
+            _print_error(
+                f"An error occurred when updating users {resource.name} quota usage: {repr(e)}"
             )
             sys.exit(1)
 
@@ -322,10 +347,7 @@ def init_default_period(yes: bool, dry_run: bool) -> None:
     from reana_db.models import UserResource
 
     if not DEFAULT_QUOTA_CPU_PERIOD_RESET_MONTHS:
-        click.secho(
-            "Default CPU quota period is not configured.",
-            fg="yellow",
-        )
+        _print_warning("Default CPU quota period is not configured.")
         return
 
     cpu_resource = get_default_quota_resource(ResourceType.cpu.name)
@@ -337,7 +359,7 @@ def init_default_period(yes: bool, dry_run: bool) -> None:
     )
     updated_rows = len(user_resources)
 
-    click.echo(
+    _print_heading(
         f"Will set the default CPU quota period for {updated_rows} users "
         f"({DEFAULT_QUOTA_CPU_PERIOD_RESET_MONTHS} months)."
     )
@@ -354,7 +376,6 @@ def init_default_period(yes: bool, dry_run: bool) -> None:
         )
     Session.commit()
 
-    click.secho(
-        f"Initialised the default CPU quota period for {updated_rows} existing users.",
-        fg="green",
+    click.echo(
+        f"Initialised the default CPU quota period for {updated_rows} existing users."
     )
